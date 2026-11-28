@@ -1,0 +1,175 @@
+name: Build Haunted Castle MAME 0.289 and YM3812 renderer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y git build-essential python3 pkg-config \
+            libsdl2-dev libsdl2-ttf-dev libfontconfig-dev libasound2-dev \
+            libx11-dev libxi-dev libxinerama-dev libgl1-mesa-dev libpulse-dev
+
+      - name: Fetch pinned MAME source
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch mame0289 https://github.com/mamedev/mame.git mame
+          mkdir -p dist
+          git -C mame rev-parse HEAD > dist/MAME_COMMIT.txt
+
+      - name: Build YM3812 renderer
+        run: |
+          set -euo pipefail
+          cat > dist/ym3812-render.cpp <<'CPP'
+          #include "ymfm_opl.h"
+          #include <algorithm>
+          #include <cstdint>
+          #include <iomanip>
+          #include <iostream>
+          #include <string>
+          int main(int argc, char **argv) {
+              ymfm::ymfm_interface intf;
+              ymfm::ym3812 chip(intf);
+              chip.reset();
+              if (argc == 2 && std::string(argv[1]) == "--rate") {
+                  std::cout << chip.sample_rate(3579545) << '\n';
+                  return 0;
+              }
+              if (argc != 1) return 2;
+              std::ios::sync_with_stdio(false);
+              std::cin.tie(nullptr);
+              std::cin >> std::setbase(0);
+              char op;
+              while (std::cin >> op) {
+                  if (op == 'W') {
+                      unsigned reg, val;
+                      if (!(std::cin >> reg >> val) || reg > 255 || val > 255) return 2;
+                      chip.write_address(uint8_t(reg));
+                      chip.write_data(uint8_t(val));
+                  } else if (op == 'S') {
+                      uint32_t count;
+                      if (!(std::cin >> count) || count > 100000000) return 2;
+                      for (uint32_t i = 0; i < count; ++i) {
+                          ymfm::ym3812::output_data sample;
+                          chip.generate(&sample);
+                          uint16_t pcm = uint16_t(int16_t(std::clamp(sample.data[0], -32768, 32767)));
+                          char bytes[2] = {char(pcm & 255), char(pcm >> 8)};
+                          std::cout.write(bytes, 2);
+                      }
+                  } else if (op == 'R') {
+                      chip.reset();
+                  } else return 2;
+              }
+              return (std::cin.eof() && std::cout.good()) ? 0 : 2;
+          }
+          CPP
+          src=mame/3rdparty/ymfm/src
+          g++ -O2 -std=c++17 -I"$src" dist/ym3812-render.cpp "$src"/*.cpp -o dist/ym3812-render
+          dist/ym3812-render --rate > dist/YM3812_RATE.txt
+          cat <<'EOF' | dist/ym3812-render > /tmp/opl2-smoke.raw
+          W 0x20 0x21
+          W 0x23 0x21
+          W 0x40 0x10
+          W 0x43 0x00
+          W 0x60 0xf2
+          W 0x63 0xf2
+          W 0x80 0x44
+          W 0x83 0x44
+          W 0xc0 0x00
+          W 0xa0 0x98
+          W 0xb0 0x31
+          S 8192
+          EOF
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+          data = Path('/tmp/opl2-smoke.raw').read_bytes()
+          assert len(data) == 8192 * 2
+          assert any(struct.unpack('<8192h', data)), 'YM3812 output is silent'
+          PY
+          cp mame/3rdparty/ymfm/LICENSE dist/YMFM_LICENSE.txt
+
+      - name: Build MAME Haunted Castle subtarget
+        working-directory: mame
+        run: |
+          set -euo pipefail
+          make -j2 SUBTARGET=hcastle SOURCES=src/mame/konami/hcastle.cpp \
+            REGENIE=1 PTR64=1 NOWERROR=1 OPTIMIZE=2 SYMBOLS=0 \
+            USE_QTDEBUG=0 NO_USE_PORTAUDIO=1 NO_USE_PULSEAUDIO=1 \
+            NO_USE_PIPEWIRE=1 NO_USE_MIDI=1
+
+      - name: Validate and package
+        run: |
+          set -euo pipefail
+          if [[ -x mame/mamehcastle ]]; then
+            bin=mame/mamehcastle
+          elif [[ -x mame/hcastle ]]; then
+            bin=mame/hcastle
+          else
+            echo 'MAME binary not found' >&2
+            exit 1
+          fi
+          install -m755 "$bin" dist/mamehcastle
+          strip --strip-unneeded dist/mamehcastle
+          cp -r mame/plugins dist/
+          cp mame/COPYING dist/MAME_COPYING.txt
+          cp -r mame/docs/legal dist/legal
+          printf '%s\n' https://github.com/mamedev/mame/tree/mame0289 > dist/MAME_SOURCE.txt
+          mkdir -p dist/lib
+          ldd dist/mamehcastle > dist/LDD_MAME.txt
+          ldd dist/ym3812-render > dist/LDD_YM3812.txt
+          # Include SDL2_ttf for the analysis container, where it may be absent.
+          ttf=$(awk '/libSDL2_ttf-2.0.so.0 => \/[^ ]+/ {print $3}' dist/LDD_MAME.txt)
+          if [[ -n "$ttf" ]]; then
+            cp -L "$ttf" dist/lib/libSDL2_ttf-2.0.so.0
+            cp /usr/share/doc/libsdl2-ttf-2.0-0/copyright dist/lib/SDL2_ttf_COPYRIGHT.txt
+          fi
+          cat > dist/run-mame.sh <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          dir=$(cd -- "$(dirname -- "$0")" && pwd)
+          export LD_LIBRARY_PATH="$dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          exec "$dir/mamehcastle" -pluginspath "$dir/plugins" "$@"
+          SH
+          chmod +x dist/run-mame.sh
+          export SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy
+          dist/run-mame.sh -version | tee dist/MAME_VERSION.txt
+          grep -F '0.289' dist/MAME_VERSION.txt
+          dist/run-mame.sh -listfull > dist/MAME_DRIVERS.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          names = {line.split()[0] for line in Path('dist/MAME_DRIVERS.txt').read_text().splitlines() if line.split()}
+          expected = {'hcastle','hcastlek','hcastlee','akumajou','akumajoun'}
+          assert expected <= names, expected - names
+          PY
+          dist/run-mame.sh -listxml hcastle > dist/HCASTLE_LISTXML.xml
+          cat > dist/RENDERER_USAGE.txt <<'EOF'
+          ym3812-render --rate: integer native sample rate at 3579545 Hz.
+          Exact clock/sample ratio: 3579545/72 Hz.
+          stdin: W <register> <value> (decimal or 0x hexadecimal),
+                 S <number of native samples>, R (reset).
+          stdout: signed 16-bit little-endian mono PCM, no header.
+          Register writes are immediate; no CPU/timer/bus scheduling simulation.
+          EOF
+          du -sh dist
+
+      - name: Upload Linux x86_64 binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: konami-hcastle-mame-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 7
